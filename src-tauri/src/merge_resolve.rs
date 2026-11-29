@@ -65,6 +65,34 @@ pub fn resolve_conflict_set(sides: &[ConflictSides]) -> Option<Vec<ResolvedFile>
 }
 
 fn resolve_one(s: &ConflictSides) -> Option<ResolvedFile> {
+    resolve_one_with_additions(s, false)
+}
+
+/// 同步专用收敛：同模板新建日/周文件的独有任务可并存；公共严格接口保持人工契约。
+pub(crate) fn resolve_sync_conflict_set(sides: &[ConflictSides]) -> Option<Vec<ResolvedFile>> {
+    sides.iter().map(|s| resolve_one(s).or_else(|| {
+        if s.base.is_some() || !is_task_semantic(&s.path) {
+            return None;
+        }
+        let framework = |bytes: &[u8]| -> Option<String> {
+            let lines = split_lines(std::str::from_utf8(bytes).ok()?);
+            let mut out = Vec::new();
+            for block in split_blocks(&lines) {
+                if matches!(block, Blk::Plain { .. }) {
+                    push_block(&block, &lines, &mut out);
+                }
+            }
+            Some(out.concat())
+        };
+        let ours = framework(s.ours.as_deref()?)?;
+        if ours.is_empty() || ours != framework(s.theirs.as_deref()?)? {
+            return None; // 标题、备注等正文分歧仍交人工，不能猜成同模板。
+        }
+        resolve_one_with_additions(s, true)
+    })).collect()
+}
+
+fn resolve_one_with_additions(s: &ConflictSides, allow_additions: bool) -> Option<ResolvedFile> {
     let (ours_b, theirs_b) = (s.ours.as_ref()?, s.theirs.as_ref()?);
     if !is_supported_path(&s.path) {
         return None; // 扩展名/路径形态不支持 → 人工
@@ -97,6 +125,7 @@ fn resolve_one(s: &ConflictSides) -> Option<ResolvedFile> {
             &split_lines(ours),
             &split_lines(theirs),
             &mut notes,
+            allow_additions,
         )?;
         relocate_stranded_tasks(&mut lines, is_week_path(&s.path));
         ensure_inner_newlines(&mut lines);
@@ -329,6 +358,7 @@ fn task_semantic_merge(
     ours: &[Line],
     theirs: &[Line],
     notes: &mut Vec<String>,
+    allow_additions: bool,
 ) -> Option<Vec<String>> {
     let bb = split_blocks(base);
     let ob = split_blocks(ours);
@@ -365,7 +395,7 @@ fn task_semantic_merge(
         ours, theirs, &mut out, notes, add_add_file, &mut unpaired_ours, &mut unpaired_theirs,
     )?;
 
-    if add_add_file && unpaired_ours > 0 && unpaired_theirs > 0 {
+    if add_add_file && !allow_additions && unpaired_ours > 0 && unpaired_theirs > 0 {
         return None; // 双机独立起草了不同内容 → 整体人工
     }
     ensure_inner_newlines(&mut out);
@@ -842,6 +872,31 @@ mod tests {
         let theirs = "# 冲突\n\n## 日任务\n- [ ] (P1) B 的版本\n";
         let got = resolved_content(&sides("days/2026-09-11.md", None, ours, theirs));
         assert!(got.is_none());
+    }
+
+    #[test]
+    fn sync_add_add_keeps_distinct_tasks_but_rejects_framework_changes() {
+        let ours = "# D\n\n## 日任务\n- [ ] 共同任务\n- [ ] 本机任务\n\n## 备注\n";
+        let theirs = "# D\n\n## 日任务\n- [x] 共同任务\n- [ ] 对端任务\n  - 子行\n\n## 备注\n";
+        let s = sides("days/2026-11-29.md", None, ours, theirs);
+        assert!(resolve_conflict_set(std::slice::from_ref(&s)).is_none());
+        let resolved = resolve_sync_conflict_set(&[s]).unwrap();
+        let got = std::str::from_utf8(&resolved[0].content).unwrap();
+        assert_eq!(got.matches("共同任务").count(), 1);
+        assert!(got.contains("- [x] 共同任务"));
+        for task in ["- [ ] 本机任务", "- [ ] 对端任务\n  - 子行"] {
+            assert!(got.contains(task));
+            assert!(got.find(task).unwrap() < got.find("## 备注").unwrap());
+        }
+        let changed = theirs.replace("## 备注", "## 不同正文");
+        assert!(resolve_sync_conflict_set(&[sides("days/2026-11-29.md", None, ours, &changed)]).is_none());
+        let base = "# D\n## 日任务\n- [ ] 旧正文\n## 备注\n";
+        let left = base.replace("旧正文", "本机正文");
+        let right = base.replace("旧正文", "对端正文");
+        assert!(resolve_sync_conflict_set(&[sides("days/2026-11-29.md", Some(base), &left, &right)]).is_none());
+        let mut deleted = sides("days/2026-11-29.md", Some(ours), ours, theirs);
+        deleted.ours = None;
+        assert!(resolve_sync_conflict_set(&[deleted]).is_none());
     }
 
     /// 有 base 的同任务双改：本机改措辞 + 对端勾选 → 两行都保留（X5 契约）。

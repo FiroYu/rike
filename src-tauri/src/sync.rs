@@ -341,10 +341,10 @@ impl SyncEngine {
             let _g = io.lock().unwrap_or_else(|p| p.into_inner());
             self.backend.rebase(&self.repo_dir)?;
         }
-        // pull 周期产出的自动合并提交必须当场推走：静默 pull 本身不推送，
-        // 调度门禁又只看工作区是否脏（合并已提交 = 不脏），不推将永远滞留。
+        // 已提交积压（含上轮合并/心跳 push 失败）也必须补推：工作区已干净，
+        // 仅依赖本轮自动合并清单会漏掉它们，让心跳把队列深度变化再提交一遍。
         let auto_merged = self.backend.take_auto_merged();
-        if !auto_merged.is_empty() {
+        if !auto_merged.is_empty() || self.unpushed_count()? > 0 {
             self.push_staged(io)?;
         }
         Ok(auto_merged)
@@ -356,6 +356,12 @@ impl SyncEngine {
     /// 返回是否写入。提交失败时文件留在工作区，由下一轮同步顺带推走。
     pub fn heartbeat_if_stale(&self, io: &std::sync::Mutex<()>) -> Result<bool, SyncError> {
         if !heartbeat_enabled() {
+            return Ok(false);
+        }
+        // 先送走已提交积压，不让心跳自身提交抬高深度后反复触发 stale。
+        // 同步失败直接上抛；成功后由下轮心跳报告回落深度，不在本轮追加提交。
+        if self.unpushed_count()? > 0 {
+            self.sync_cycle_staged(&format!("{} 重试待推送提交", commit_prefix()), io)?;
             return Ok(false);
         }
         let tag = heartbeat_file_tag(&machine_tag());
@@ -704,7 +710,7 @@ impl CliGitBackend {
                 s.base = Some(content.clone());
             }
         }
-        let Some(resolved) = crate::merge_resolve::resolve_conflict_set(&sides) else {
+        let Some(resolved) = crate::merge_resolve::resolve_sync_conflict_set(&sides) else {
             self.git(repo_dir, &["merge", "--abort"]).ok();
             return Err(SyncError::Git(
                 "存在不可自动合并的文件（非文本/内容双改分歧/删除对修改）".into(),
@@ -1518,6 +1524,29 @@ mod tests {
         );
     }
 
+    /// 双端各建当天文件：严格 resolver 拒绝的独有任务走同步窄回退，下一轮不再冲突。
+    #[test]
+    fn staged_add_add_distinct_tasks_converge_and_push() {
+        let (a, b, _) = setup_two_party("add-add-distinct");
+        let eng_a = SyncEngine::with_backend(&a, Box::new(CliGitBackend::default()));
+        let eng_b = SyncEngine::with_backend(&b, Box::new(CliGitBackend::default()));
+        let io = std::sync::Mutex::new(());
+        let day = "days/2026-11-29.md";
+        write_file(&a, day, "# D\n## 日任务\n- [ ] 本机任务\n## 备注\n");
+        eng_a.sync_cycle_staged("a new day", &io).unwrap();
+        write_file(&b, day, "# D\n## 日任务\n- [ ] 对端任务\n  - 子行\n## 备注\n");
+        let status = eng_b.sync_cycle_staged("b new day", &io).unwrap();
+        assert!(matches!(status, SyncStatus::Pushed { auto_merged, .. } if auto_merged == vec![day]));
+        assert_eq!(eng_b.unpushed_count().unwrap(), 0);
+        assert!(!eng_b.has_local_changes());
+        let got = std::fs::read_to_string(b.join(day)).unwrap();
+        assert!(got.contains("本机任务") && got.contains("对端任务\n  - 子行"));
+        assert!(got.find("对端任务").unwrap() < got.find("## 备注").unwrap());
+        eng_a.pull_staged(&io).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join(day)).unwrap(), got);
+        assert_eq!(eng_b.sync_cycle_staged("repeat", &io).unwrap(), SyncStatus::NothingToPush);
+    }
+
     /// 冲突在 pull 路径（静默拉取）同样自动合并。
     #[test]
     fn pull_staged_auto_resolves() {
@@ -1944,5 +1973,32 @@ mod tests {
         assert!(eng.heartbeat_if_stale(&io).unwrap());
         let second = std::fs::read_to_string(&path).unwrap();
         assert!(second.contains("\"queueDepth\": 1"), "脏树心跳深度为 1");
+    }
+
+    /// fetch 正常但心跳 push 失败：重试不能新增心跳，静默 pull 必须补推积压。
+    #[test]
+    fn heartbeat_failed_push_does_not_grow_queue_and_silent_pull_recovers() {
+        let (a, _b, _) = setup_two_party("heartbeat-push-failure");
+        let eng = SyncEngine::with_backend(&a, Box::new(CliGitBackend::default()));
+        let io = std::sync::Mutex::new(());
+        let invalid = a.join("missing-remote.git");
+        run_git(Some(&a), &["config", "remote.origin.pushurl", &invalid.to_string_lossy()]).unwrap();
+        assert!(eng.heartbeat_if_stale(&io).is_err());
+        let head = run_git(Some(&a), &["rev-parse", "HEAD"]).unwrap();
+        let path = a.join(".machines").join(format!("{}.json", heartbeat_file_tag(&machine_tag())));
+        let heartbeat = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            assert!(eng.heartbeat_if_stale(&io).is_err());
+            assert!(eng.pull_staged(&io).is_err());
+            assert_eq!(eng.unpushed_count().unwrap(), 1);
+            assert_eq!(run_git(Some(&a), &["rev-parse", "HEAD"]).unwrap(), head);
+            assert_eq!(std::fs::read(&path).unwrap(), heartbeat);
+        }
+        run_git(Some(&a), &["config", "--unset", "remote.origin.pushurl"]).unwrap();
+        eng.pull_staged(&io).unwrap();
+        assert_eq!(eng.unpushed_count().unwrap(), 0);
+        assert!(!eng.has_local_changes());
+        assert!(!eng.heartbeat_if_stale(&io).unwrap());
+        assert_eq!(run_git(Some(&a), &["rev-parse", "HEAD"]).unwrap(), head);
     }
 }

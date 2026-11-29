@@ -26,7 +26,7 @@ jobs:
       - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-      - run: npm run tauri -- build --bundles nsis
+      - run: npm run tauri -- build --bundles nsis --features custom-protocol
       - uses: actions/upload-artifact@v4
         with:
           name: rike-windows
