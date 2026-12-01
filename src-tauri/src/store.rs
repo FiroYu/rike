@@ -31,10 +31,24 @@ use crate::sync::{SyncEngine, SyncError};
 /// 克隆位置（PRD D3：固定路径，天然可恢复的离线队列）。
 pub const REPO_URL: &str = "https://github.com/your-account/sticky-sync.git";
 
+/// 同步仓库地址解析：环境变量覆盖 > 设置面板配置 > 默认占位符。
+/// 环境变量空串视为未设置（冒烟脚本可能残留空值）。
+fn resolve_repo_url(env_url: Option<String>, configured: Option<String>) -> String {
+    env_url
+        .filter(|url| !url.is_empty())
+        .or(configured)
+        .unwrap_or_else(|| REPO_URL.to_string())
+}
+
 /// 环境变量覆盖（冒烟测试 / 多机部署用）：未注册 commit 前缀前，
 /// 本地跑真实 UI 必须指向测试仓库，绝不推真实的同步仓。
+/// app_config.json 的 repo_url（设置面板）在环境变量未设置时生效；
+/// 调度器启动时读取一次，面板改动需重启应用生效。
 pub fn repo_url() -> String {
-    std::env::var("STICKY_REPO_URL").unwrap_or_else(|_| REPO_URL.to_string())
+    resolve_repo_url(
+        std::env::var("STICKY_REPO_URL").ok(),
+        crate::sync_config::configured_repo_url(),
+    )
 }
 
 pub fn default_repo_dir() -> PathBuf {
@@ -1258,5 +1272,40 @@ mod sticky_tests {
     fn missing_stickies_root_is_empty() {
         let (_dir, store, _day) = setup();
         assert!(store.list_stickies("default").unwrap().stickies.is_empty());
+    }
+
+    #[test]
+    fn repo_url_prefers_env_over_configured() {
+        assert_eq!(
+            resolve_repo_url(
+                Some("https://github.com/smoke/test-sync.git".into()),
+                Some("https://github.com/real/work-sync.git".into()),
+            ),
+            "https://github.com/smoke/test-sync.git"
+        );
+    }
+
+    #[test]
+    fn repo_url_empty_env_falls_back_to_configured() {
+        assert_eq!(
+            resolve_repo_url(
+                Some(String::new()),
+                Some("https://github.com/real/work-sync.git".into()),
+            ),
+            "https://github.com/real/work-sync.git"
+        );
+    }
+
+    #[test]
+    fn repo_url_uses_configured_before_placeholder() {
+        assert_eq!(
+            resolve_repo_url(None, Some("https://github.com/real/work-sync.git".into())),
+            "https://github.com/real/work-sync.git"
+        );
+    }
+
+    #[test]
+    fn repo_url_falls_back_to_placeholder() {
+        assert_eq!(resolve_repo_url(None, None), REPO_URL);
     }
 }

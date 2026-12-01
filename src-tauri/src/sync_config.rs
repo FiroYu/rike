@@ -31,7 +31,11 @@ pub struct SyncConfigView {
 static CACHE: RwLock<Option<SyncConfig>> = RwLock::new(None);
 
 fn config_path() -> Result<PathBuf, CmdError> {
-    crate::store::default_repo_dir()
+    config_path_in(&crate::store::default_repo_dir())
+}
+
+fn config_path_in(repo_dir: &std::path::Path) -> Result<PathBuf, CmdError> {
+    repo_dir
         .parent()
         .map(|dir| dir.join("app_config.json"))
         .ok_or_else(config_error)
@@ -57,7 +61,11 @@ fn valid_repo_url(url: &str) -> bool {
 }
 
 fn read_config() -> Result<SyncConfig, CmdError> {
-    let config: SyncConfig = match fs::read(config_path()?) {
+    read_config_in(&config_path()?)
+}
+
+fn read_config_in(path: &std::path::Path) -> Result<SyncConfig, CmdError> {
+    let config: SyncConfig = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| config_error())?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => SyncConfig::default(),
         Err(_) => return Err(config_error()),
@@ -68,6 +76,13 @@ fn read_config() -> Result<SyncConfig, CmdError> {
         return Err(config_error());
     }
     Ok(config)
+}
+
+/// 调度器用的仓库地址（app_config.json 的 repo_url，即设置面板保存的值）。
+/// 文件缺失、损坏或校验失败一律按未配置处理，由调用方回退默认值；
+/// 调度器启动时读取一次，面板改动需重启应用生效。
+pub(crate) fn configured_repo_url() -> Option<String> {
+    read_config().ok().map(|config| config.repo_url)
 }
 
 #[cfg(target_os = "android")]
@@ -205,7 +220,7 @@ pub fn set_sync_config(
 
 #[cfg(test)]
 mod tests {
-    use super::SyncConfig;
+    use super::*;
 
     #[test]
     fn old_config_without_update_pat_round_trips() {
@@ -216,5 +231,38 @@ mod tests {
         let decoded: SyncConfig = serde_json::from_str(&encoded).expect("配置应可往返");
         assert_eq!(decoded.update_pat, "");
         assert_eq!(decoded.pat, "secret");
+    }
+
+    #[test]
+    fn configured_repo_url_reads_saved_panel_value() {
+        let root =
+            std::env::temp_dir().join(format!("sticky-config-read-{}", std::process::id()));
+        let repo_dir = root.join("sticky-sync");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let path = config_path_in(&repo_dir).unwrap();
+        assert_eq!(path, root.join("app_config.json"));
+        let saved = r#"{"repo_url":"https://github.com/demo/panel-sync.git","pat":"","update_pat":""}"#;
+        std::fs::write(&path, saved).unwrap();
+        assert_eq!(
+            read_config_in(&path).unwrap().repo_url,
+            "https://github.com/demo/panel-sync.git"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_config_rejects_non_github_repo_url() {
+        let root =
+            std::env::temp_dir().join(format!("sticky-config-invalid-{}", std::process::id()));
+        let repo_dir = root.join("sticky-sync");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let path = config_path_in(&repo_dir).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"repo_url":"https://evil.example.com/repo.git","pat":"","update_pat":""}"#,
+        )
+        .unwrap();
+        assert!(read_config_in(&path).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

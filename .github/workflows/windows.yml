@@ -34,3 +34,18 @@ jobs:
             src-tauri/target/release/app.exe
             src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+      # Release 的便携资产必须取 NSIS 包内变体（与装机文件同源；磁盘 target
+      # 变体哈希互异）。runner 预装完整 7-Zip，在此提取，发布端无需本地解包。
+      - name: Extract portable app.exe from NSIS bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          $setup = (Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1).FullName
+          & "C:\Program Files\7-Zip\7z.exe" e $setup -odist-portable app.exe -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist-portable/app.exe")) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rike-windows-portable
+          path: dist-portable/app.exe
+          if-no-files-found: error
